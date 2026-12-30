@@ -7,7 +7,7 @@ A simple file manager written in `bash`.
 - It's Fucking Fast 🚀
 - Minimal (*only requires **bash** and coreutils*)
 - Smooth Scrolling (*using **vim** keybindings*)
-- Works on **Linux**, **BSD**, **macOS**, **Haiku** etc.
+- Built for **Linux** first; also runs on **macOS** and **Windows** (Git Bash / MSYS2). See [platforms](#platform-notes).
 - Supports `LS_COLORS`!
 - File Operations (*copy, paste, cut, **ranger style bulk rename**, etc*) 
 <img src="https://i.imgur.com/tjIWUjf.jpg" alt="img" height="213px" align="right"/>
@@ -20,7 +20,12 @@ A simple file manager written in `bash`.
 - ✨**New**: vim-like relative number.
 - ✨**New**: history directory browser based on .bash_history.
 - ✨**New**: directory jump (kinda like Harpoon (Vim plugin)).
-- ✨**New**: extract/archive directly with 7z.
+- ✨**New**: extract/archive with 7z (falls back to unzip/tar/zip).
+- ✨**New**: visual selection and vim-like counts (`10y`, `25G`).
+- ✨**New**: undo for trash, move and rename.
+- ✨**New**: paste conflict handling (skip, overwrite, rename).
+- ✨**New**: sort by name, size or time.
+- ✨**New**: opened programs keep running after `fff` closes.
 - ❌**Removed**: favourites/bookmarks.
 
 
@@ -36,6 +41,10 @@ A simple file manager written in `bash`.
         * [Bash and Zsh](#bash-and-zsh)
         * [Fish](#fish)
 * [Usage](#usage)
+    * [Selecting files](#selecting-files)
+    * [Paste conflicts](#paste-conflicts)
+    * [Undo and trash](#undo-and-trash)
+* [Platform notes](#platform-notes)
 * [Customization](#customization)
 * [Customizing the keybindings.](#customizing-the-keybindings)
     * [Keybindings](#keybindings)
@@ -49,20 +58,20 @@ A simple file manager written in `bash`.
 
 ## Dependencies
 
-- `bash 3.2+`
-- `coreutils`
-    - File operations.
-- `xdg-utils` (*optional*)
+- `bash 4.3+` (macOS ships 3.2: `brew install bash`)
+- `coreutils`, `findutils` and `file`
+    - File operations and file type detection.
+- A `ja_JP.UTF-8` locale
+    - Used inside `fff` so Japanese file names render. Programs opened from `fff` keep your own `LANG`.
+- `xdg-utils` (*optional*, Linux)
     - Program handling (*non-text*).
-    - *Not needed on macos and Haiku.*
     - *Customizable (if not using `xdg-open`): `$FFF_OPENER`.*
-- `7z.`
+- `7z` (*optional*)
+    - Without it, `zip`, `unzip` and `tar` cover the common formats.
 
 **Dependencies for image display**
 
 - `chafa`
-- `xdotool` for X.
-- `fbset` for the framebuffer.
 
 
 ## Installation
@@ -157,7 +166,7 @@ x: view file/dir attributes
 ✨i: display image with chafa (while viewing you can scroll with j/k)
 ✨z: extract an archive with 7z
 ✨Z: archive a folder with 7z
-✨H: Opens a view of deduplicated `cd` history from ~/.bash_history (most recent first)
+✨H: deduplicated `cd` history from ~/.bash_history, or ~/.zsh_history if that is empty (most recent first)
 
 down:  scroll down
 up:    scroll up
@@ -171,7 +180,7 @@ X: toggle executable
 
 y: mark copy
 m: mark move
-d: mark trash (~/.local/share/fff/trash/)
+d: mark trash (~/.local/share/fff/trash/); inside the trash, delete permanently
 s: mark symbolic link
 b: mark bulk rename
 
@@ -183,6 +192,14 @@ B: mark all for bulk rename
 
 p: execute paste/move/delete/bulk_rename
 c: clear file selections
+
+✨u: undo the last trash, move or rename
+✨o: cycle sorting (name, size, time)
+
+✨V: visual mode, move, then y/m/d/s/b (Esc cancels)
+✨10y / 10m / 10d / 10s / 10b: mark 10 files from the cursor
+✨25G: go to line 25
+✨Ctrl+D / Ctrl+U: half page down / up
 
 q: exit with 'cd' (if enabled).
 Ctrl+C: exit without 'cd'.
@@ -201,6 +218,38 @@ Ctrl+C: exit without 'cd'.
     Press ' again → Directory 2 saved
     Press ; to switch between /project/docs and /project/src
     Press ' a third time → Saved directories cleared
+
+### Selecting files
+
+Marks follow the file itself, so searching, sorting or showing hidden files keeps them. Marking in another directory starts a new selection.
+
+### Paste conflicts
+
+If a name already exists, `fff` asks before doing anything.
+
+- **One conflict:** a prompt for `s` (skip), `o` (overwrite) or `r` (rename). Any other key cancels.
+- **Several:** the list opens in `$VISUAL` / `$EDITOR`. Every line starts as `s`; change it to `o` or `r`. Empty the file to cancel.
+
+```
+# s = skip, o = overwrite, r = rename. Empty the file to cancel.
+s  report.txt
+o  photo.png
+r  notes.md
+```
+
+`r` pastes as `name_1.ext`. `o` moves the old item to the trash first; a folder is replaced, not merged.
+
+### Undo and trash
+
+- `u` reverses the last trash, move or rename. It goes back one step and is forgotten on quit. Copies and links are not undone.
+- Trashing with a custom `$FFF_TRASH_CMD` can't be undone.
+- Inside the trash directory (`t`), `d` then `p` **deletes permanently** after a confirmation.
+
+## Platform notes
+
+- **Linux:** the main target.
+- **macOS:** secondary. Needs a newer bash; `fff` looks for a Homebrew or MacPorts one and restarts with it.
+- **Windows:** run it from Git Bash or an MSYS2 MINGW shell (not PowerShell or cmd). Office documents open in Microsoft Office. `s` may create a copy instead of a link unless native symlinks are enabled. The plain MSYS shell is not detected as Windows.
 
 ## Customization
 
@@ -253,11 +302,11 @@ export FFF_CD_FILE=~/.fff_d
 export FFF_TRASH=~/.local/share/fff/trash
 
 # Trash Command
-# Default: 'mv'
+# Default: unset (fff moves files into $FFF_TRASH itself)
 #          Define a custom program to use to trash files.
 #          The program will be passed the list of selected files
 #          and directories.
-export FFF_TRASH_CMD="mv"
+export FFF_TRASH_CMD="trash-put"
 
 # File format.
 # Customize the item string.
@@ -339,6 +388,8 @@ export FFF_KEY_BULK_RENAME_ALL="B"
 
 export FFF_KEY_PASTE="p"
 export FFF_KEY_CLEAR="c"
+export FFF_KEY_UNDO="u"
+export FFF_KEY_SORT="o"
 
 export FFF_KEY_RENAME="r"
 export FFF_KEY_MKDIR="n"

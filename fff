@@ -3,8 +3,28 @@
 # fff - fucking fast file-manager. (original)
 # ffff - fork fucking fast file-manager.
 
+# Needs bash 4.3+. macOS ships 3.2, so look for a newer one and restart with it.
+# Keep this block first and free of newer syntax.
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
+    for newer in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash; do
+        [[ -x $newer ]] &&
+            "$newer" -c '((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3)))' &&
+            exec "$newer" "$0" "$@"
+    done
+    printf '%s\n' "fff needs bash 4.3 or newer (yours: $BASH_VERSION)." \
+                  "On macOS try: brew install bash" >&2
+    exit 1
+fi
+
 # Global variable for repeat count
+# fff itself runs in Japanese UTF-8 so Japanese file names render.
+# Programs opened from fff get the original LANG back (see 'user_env').
+orig_lang=${LANG-} had_lang=${LANG+1}
 LANG=ja_JP.UTF-8
+declare -A marks=()   # marked files, keyed by full path
+visual=               # anchor row while in visual mode
+sort_mode=name        # name, size or time
+undo_now=() undo_was=()   # last trash/move/rename: current and old paths
 repeat_count=""
 history_full_list=()
 history_mode=0
@@ -102,25 +122,26 @@ setup_options() {
 get_term_size() {
     # Get terminal size ('stty' is POSIX and always available).
     # This can't be done reliably across all bash versions in pure bash.
-    read -r LINES COLUMNS < <(stty size)
-
+    # No 'read' here: inside the WINCH trap it loses every later resize.
+    local size=($(stty size))
+    LINES=${size[0]} COLUMNS=${size[1]}
     # Max list items that fit in the scroll area.
     ((max_items=LINES-3))
+    ((max_items < 1)) && max_items=1
 }
 
 get_ls_colors() {
     # Parse the LS_COLORS variable and declare each file type
     # as a separate variable.
     # Format: ':.ext=0;0:*.jpg=0;0;0:*png=0;0;0;0:'
-    if [[ -z $LS_COLORS ]]; then
-        if [[ $OSTYPE == darwin* ]]; then
-            # macOS uses BSD LSCOLORS by default; provide a clean GNU LS_COLORS fallback.
-            LS_COLORS="di=01;34:ln=01;36:pi=40;33:so=01;35:bd=40;33;01:cd=40;33;01:ex=01;32:mi=01;31;7:*.tar=01;31:*.tgz=01;31:*.zip=01;31:*.7z=01;31:*.gz=01;31:*.bz2=01;31:*.xz=01;31:*.rar=01;31:*.jpg=01;35:*.jpeg=01;35:*.png=01;35:*.gif=01;35:*.webp=01;35:*.heic=01;35:*.svg=01;35:*.mp4=01;35:*.mov=01;35:*.mkv=01;35:*.mp3=00;36:*.wav=00;36:*.flac=00;36:*.pdf=01;33:*.md=00;33:*.json=00;33:*.sh=01;32"
-        else
-            FFF_LS_COLORS=0
-            return
-        fi
+    if [[ -z $LS_COLORS && $OSTYPE != darwin* ]]; then
+        FFF_LS_COLORS=0
+        return
     fi
+
+    # macOS has no LS_COLORS by default.
+    [[ -z $LS_COLORS ]] &&
+        LS_COLORS="di=01;34:ln=01;36:pi=40;33:so=01;35:bd=40;33;01:cd=40;33;01:ex=01;32:mi=01;31;7:*.tar=01;31:*.tgz=01;31:*.zip=01;31:*.7z=01;31:*.gz=01;31:*.bz2=01;31:*.xz=01;31:*.rar=01;31:*.jpg=01;35:*.jpeg=01;35:*.png=01;35:*.gif=01;35:*.webp=01;35:*.heic=01;35:*.svg=01;35:*.mp4=01;35:*.mov=01;35:*.mkv=01;35:*.mp3=00;36:*.wav=00;36:*.flac=00;36:*.pdf=01;33:*.md=00;33:*.json=00;33:*.sh=01;32"
 
     # Turn $LS_COLORS into an array.
     IFS=: read -ra ls_cols <<< "$LS_COLORS"
@@ -155,6 +176,55 @@ get_ls_colors() {
     export "${ls_cols[@]}" &>/dev/null
 }
 
+user_env() {
+    # Run a command with the LANG fff was started with.
+    if [[ $had_lang ]]; then
+        LANG=$orig_lang "$@"
+    else
+        "$@"
+    fi
+}
+
+free_name() {
+    # free_name <dir> <name> [is_dir]: set REPLY to an unused path in <dir>.
+    local base=$2 ext= n=1
+    [[ ! $3 && $2 == ?*.* ]] && base=${2%.*} ext=.${2##*.}
+    REPLY=$1/$2
+    while [[ -e $REPLY || -L $REPLY ]]; do
+        REPLY=$1/${base}_$((n++))$ext
+    done
+}
+
+sort_items() {
+    # Reorder the array named by $1: biggest or newest first.
+    local -n items=$1
+    ((${#items[@]} > 1)) && [[ $sort_mode != name ]] || return
+    local fmt=%s line
+    [[ $sort_mode == time ]] && fmt=%Y
+    local sorted=()
+    if stat --version &>/dev/null; then
+        while IFS= read -r -d '' line; do
+            sorted+=("${line#* }")
+        done < <(printf '%s\0' "${items[@]}" |
+                 xargs -0 stat --printf="$fmt %n\0" -- | sort -z -s -k1,1nr)
+    else
+        [[ $sort_mode == time ]] && fmt=%m || fmt=%z
+        while IFS= read -r line; do
+            sorted+=("${line#* }")
+        done < <(printf '%s\0' "${items[@]}" |
+                 xargs -0 stat -f "$fmt %N" -- | sort -s -k1,1nr)
+    fi
+    items=("${sorted[@]}")
+}
+
+reload() {
+    # Re-read the directory but stay near the same row.
+    local at=$scroll
+    read_dir
+    scroll=$((at > list_total ? list_total : at))
+    redraw
+}
+
 get_mime_type() {
     # Get a file's mime_type.
     mime_type=$(file "-${file_flags:-biL}" "$1" 2>/dev/null)
@@ -177,9 +247,12 @@ status_line() {
         #                            This ensures `status_text` is safe for display in terminals.
         local status_text="${1:-$'\e[37;40m .bash_history directory index ('${PWD//[^[:print:]]/^[}$') '}"
     else
-        local mark_ui="[${#marked_files[@]}] selected (${file_program[*]}) [p] ->"
+        local mark_ui="[${#marks[@]}] selected (${file_program[*]}) [p] ->"
+        [[ $visual ]] && mark_ui="-- VISUAL -- "
         # Use current PWD
-        local status_text="${1:-${PWD//[^[:print:]]/^[}}"
+        local tag=
+        [[ $sort_mode != name ]] && tag="[$sort_mode] "
+        local status_text="${1:-$tag${PWD//[^[:print:]]/^[}}"
     fi
 
     # Escape the directory string.
@@ -204,16 +277,16 @@ status_line() {
            "${FFF_COL2:-7}" \
            "$COLUMNS" "" \
            "($((scroll+1))/$((list_total+1)))" \
-           "${marked_files[*]:+${mark_ui}}" \
+           "$([[ ${#marks[@]} != 0 || $visual ]] && printf %s "$mark_ui")" \
            "$status_text" \
            "$LINES"
 }
 
 read_dir() {
     # Read a directory to an array and sort it directories first.
-    local dirs=()
-    local files=()
-    local item_index=0
+    local dirs
+    local files
+    local item_index
 
     # Set window name.
     printf '\e]2;fff: %s\e'\\ "$PWD"
@@ -234,6 +307,9 @@ read_dir() {
             files+=("$item")
         fi
     done
+
+    [[ $sort_mode == time ]] && sort_items dirs
+    sort_items files
 
     list=("${dirs[@]}" "${files[@]}")
 
@@ -326,8 +402,12 @@ print_line() {
     (($1 == scroll)) &&
         format+="\\e[1;3${FFF_COL4:-7};7m"
 
+    # Rows inside the visual selection.
+    [[ $visual ]] && (($1 != scroll &&
+        ($1 - visual) * ($1 - scroll) <= 0)) && format+="\\e[7m"
+
     # If the list item is marked for operation.
-    [[ ${marked_files[$1]} == "${list[$1]:-null}" ]] && {
+    [[ ${marks[${list[$1]}]} ]] && {
         format+=\\e[3${FFF_COL3:-1}m${mark_pre}
         suffix+=${mark_post}
     }
@@ -384,7 +464,7 @@ redraw_numbers() {
     ((scroll_start < 0)) && scroll_start=0  # Clamp to 0 to avoid negative values
 
     local scroll_end=$((scroll_start + max_items))  # Last visible line index (exclusive)
-    ((scroll_end >= list_total)) && scroll_end=$((list_total + 1))  # Clamp to end of list
+    ((scroll_end > list_total + 1)) && scroll_end=$((list_total + 1))  # Clamp to end of list
 
     # Maximum number of lines to visually render (limit relative line number logic)
     local max_display_lines=300
@@ -489,32 +569,23 @@ show_history() {
     saved_scroll=$scroll
     saved_list_total=$list_total
     saved_PWD=$PWD
-    saved_marked_files=("${marked_files[@]}")
     saved_search=$search
     saved_history_mode=$history_mode
 
     # Get unique history entries (most recent first).
-    # Compatible with Linux (tac / ~/.bash_history) and macOS/BSD (tail -r / ~/.zsh_history fallback).
-    local hist_file="$HOME/.bash_history"
+    local hist_file=$HOME/.bash_history
     [[ ! -s $hist_file && -s $HOME/.zsh_history ]] &&
-        hist_file="$HOME/.zsh_history"
-
-    local rev_cmd="cat"
-    if command -v tac >/dev/null 2>&1; then
-        rev_cmd="tac"
-    elif tail -r </dev/null >/dev/null 2>&1; then
-        rev_cmd="tail -r"
-    fi
+        hist_file=$HOME/.zsh_history
 
     history_list=()
     if [[ -r $hist_file ]]; then
         while IFS= read -r line; do
             history_list+=("$line")
         done < <(
-            $rev_cmd "$hist_file" 2>/dev/null |
-            sed 's/^: [0-9]*:[0-9]*;//' |
-            grep -E '^cd (/|/mnt/|/[a-zA-Z]/|[a-zA-Z]:\\|~)' |
-            awk '!seen[$0]++'
+            sed 's/^: [0-9]*:[0-9]*;//' "$hist_file" |
+            grep -E '^cd (/|~|/mnt/|/[a-zA-Z]/|[a-zA-Z]:\\)' |
+            awk '{line[NR]=$0; last[$0]=NR}
+                 END {for (i=NR;i;i--) if (last[line[i]]==i) print line[i]}'
         )
     fi
 
@@ -531,130 +602,40 @@ show_history() {
     scroll=0
     list_total=${#history_list[@]}-1
     PWD="HISTORY"
-    marked_files=()
     search=
     history_mode=1
     redraw
 }
 
-render_img_sips() {
-    # macOS built-in terminal image preview using /usr/bin/sips + /usr/bin/perl
-    # (zero external dependencies; truecolor on modern terminals, 256-color on Terminal.app).
-    local img_path="$1"
-    local max_cols="$2"
-    local max_rows="$3"
-    local max_px_h=$((max_rows * 2))
-
-    local dims img_w img_h
-    dims=$(sips -g pixelWidth -g pixelHeight "$img_path" 2>/dev/null)
-    img_w=$(awk '/pixelWidth:/ {print $2}' <<< "$dims")
-    img_h=$(awk '/pixelHeight:/ {print $2}' <<< "$dims")
-    [[ -z $img_w || -z $img_h || $img_w -le 0 || $img_h -le 0 ]] && return 1
-
-    # Preserve aspect ratio within max_cols x (max_rows * 2) half-block pixels.
-    local target_w target_h
-    if (( img_w * max_px_h > img_h * max_cols )); then
-        target_w=$max_cols
-        target_h=$(( img_h * max_cols / img_w ))
-    else
-        target_h=$max_px_h
-        target_w=$(( img_w * max_px_h / img_h ))
-    fi
-    ((target_w < 2)) && target_w=2
-    ((target_h < 2)) && target_h=2
-
-    local tmp_bmp="/tmp/fff_img_$$.bmp"
-    sips -s format bmp -z "$target_h" "$target_w" "$img_path" --out "$tmp_bmp" >/dev/null 2>&1 || {
-        rm -f "$tmp_bmp"
-        return 1
-    }
-
-    local use_256=0
-    if [[ $TERM_PROGRAM == "Apple_Terminal" && $COLORTERM != "truecolor" && $COLORTERM != "24bit" ]]; then
-        use_256=1
-    fi
-
-    perl -e '
-        use strict; use warnings;
-        my ($file, $use_256) = @ARGV;
-        open my $fh, "<:raw", $file or exit 1;
-        local $/; my $d = <$fh>; close $fh;
-        exit 1 if length($d) < 54;
-        my ($off, $w, $h, $bpp) = (
-            unpack("V",  substr($d, 10, 4)),
-            unpack("l<", substr($d, 18, 4)),
-            unpack("l<", substr($d, 22, 4)),
-            unpack("v",  substr($d, 28, 2))
-        );
-        my $topdown = ($h < 0); $h = abs($h);
-        my $bypp = int($bpp / 8);
-        exit 1 if $bypp < 3 || $w <= 0 || $h <= 0;
-        my $stride = int(($w * $bypp + 3) / 4) * 4;
-        sub rgb256 {
-            my ($r, $g, $b) = @_;
-            return 16 + 36 * int($r * 6 / 256) + 6 * int($g * 6 / 256) + int($b * 6 / 256);
-        }
-        my $out = "";
-        for (my $y = 0; $y < $h; $y += 2) {
-            my $r0 = $topdown ? $y : ($h - 1 - $y);
-            my $r1 = ($y + 1 < $h) ? ($topdown ? ($y + 1) : ($h - 2 - $y)) : $r0;
-            for (my $x = 0; $x < $w; $x++) {
-                my $p0 = $off + $r0 * $stride + $x * $bypp;
-                my $p1 = $off + $r1 * $stride + $x * $bypp;
-                my ($b0,$g0,$rc0) = unpack("CCC", substr($d, $p0, 3));
-                my ($b1,$g1,$rc1) = unpack("CCC", substr($d, $p1, 3));
-                if ($use_256) {
-                    $out .= "\e[38;5;" . rgb256($rc0,$g0,$b0) . ";48;5;" . rgb256($rc1,$g1,$b1) . "m\xe2\x96\x80";
-                } else {
-                    $out .= "\e[38;2;${rc0};${g0};${b0};48;2;${rc1};${g1};${b1}m\xe2\x96\x80";
-                }
-            }
-            $out .= "\e[0m\n";
-        }
-        print $out;
-    ' "$tmp_bmp" "$use_256"
-
-    rm -f "$tmp_bmp"
-}
-
 draw_img() {
-    # Draw an image file on the screen using chafa (or native sips+perl fallback on macOS).
+    # Draw an image file on the screen using chafa.
 
     [[ -f "${list[scroll]}" ]] || return
     get_mime_type "${list[scroll]}"
     [[ $mime_type != image/* ]] && return
-
-    local img_backend=""
-    if type -p chafa &>/dev/null; then
-        img_backend="chafa"
-    elif type -p sips &>/dev/null && type -p perl &>/dev/null; then
-        img_backend="sips"
-    else
+    # chafa isn't installed, do nothing.
+    type -p chafa &>/dev/null || {
         cmd_line "error: Couldn't find 'chafa', is it installed?"
         return
-    fi
+    }
     clear_screen
     # Initialize the image index
     img_index=$scroll
     
     # Track marked files within image viewer
-    local img_marked_files=()
+    local img_marked_files=() deleted=
     
     while true; do
         # Clear the screen before displaying the image.
         clear_screen
 
-        # Get terminal height and apply 95% scaling
+        # Get terminal height and apply 98% scaling
         term_width=$(tput cols)
         term_height=$(tput lines)
         max_height=$(( term_height * 95 / 100 ))
 
         # Display the image with limited height
-        if [[ $img_backend == chafa ]]; then
-            chafa --clear -d 0 --size="${term_width}x${max_height}" --scale=max "${list[img_index]}"
-        else
-            render_img_sips "${list[img_index]}" "$term_width" "$max_height"
-        fi
+        chafa --clear -d 0 --size="${term_width}x${max_height}" --scale=max "${list[img_index]}"
 
         # Update the global scroll variable
         scroll=$img_index
@@ -675,7 +656,7 @@ draw_img() {
         fi
         
         # Wait for user input.
-        read -ern 1 key
+        IFS= read -rsn 1 key
         case "$key" in
             j)
                 # Move to the next image
@@ -716,7 +697,7 @@ draw_img() {
                     img_marked_files=()
                     marked_files=()
                     
-                    setup_terminal
+                    deleted=1
                     break
                 fi
                 ;;
@@ -729,6 +710,10 @@ draw_img() {
     # Reset the scroll position to the current image index
     scroll=$img_index
     setup_terminal
+    if [[ $deleted ]]; then
+        read_dir
+        ((scroll > list_total)) && scroll=$list_total
+    fi
     redraw
 }
 
@@ -745,61 +730,93 @@ redraw() {
     status_line
 }
 
-mark() {
-    # Mark file for operation.
-    # If an item is marked in a second directory,
-    # clear the marked files.
-    [[ $PWD != "$mark_dir" ]] &&
-        marked_files=()
-
-    # Don't allow the user to mark the empty directory list item.
-    [[ ${list[0]} == empty && -z ${list[1]} ]] &&
-        return
-
-    if [[ $1 == all ]]; then
-        if ((${#marked_files[@]} != ${#list[@]})); then
-            marked_files=("${list[@]}")
-            mark_dir=$PWD
-        else
-            marked_files=()
-        fi
-
-        redraw
-    else
-        if [[ ${marked_files[$1]} == "${list[$1]}" ]]; then
-            unset 'marked_files[scroll]'
-
-        else
-            marked_files[$1]="${list[$1]}"
-            mark_dir=$PWD
-        fi
-
-        # Clear line before changing it.
-        printf '\e[K'
-        print_line "$1"
-    fi
-
-    # Find the program to use.
-    case "$2" in
+set_op() {
+    case $1 in
         ${FFF_KEY_YANK:=y}|${FFF_KEY_YANK_ALL:=Y}) file_program=(cp -iR) ;;
         ${FFF_KEY_MOVE:=m}|${FFF_KEY_MOVE_ALL:=M}) file_program=(mv -i)  ;;
         ${FFF_KEY_LINK:=s}|${FFF_KEY_LINK_ALL:=S}) file_program=(ln -s)  ;;
-
-        # These are 'fff' functions.
-        ${FFF_KEY_TRASH:=d}|${FFF_KEY_TRASH_ALL:=D})
-            file_program=(trash)
-        ;;
-
+        ${FFF_KEY_TRASH:=d}|${FFF_KEY_TRASH_ALL:=D}) file_program=(trash) ;;
         ${FFF_KEY_BULK_RENAME:=b}|${FFF_KEY_BULK_RENAME_ALL:=B})
-            file_program=(bulk_rename)
-        ;;
+            file_program=(bulk_rename) ;;
     esac
+}
 
-    status_line
+mark() {
+    # mark <key> <from> <to> [toggle]
+    ((history_mode == 1)) && return
+    [[ ${list[0]} == empty ]] && return
+
+    # Marking in a different directory starts a new selection.
+    [[ $PWD != "$mark_dir" ]] && marks=()
+    mark_dir=$PWD
+
+    local i from=$2 to=$3 path
+    ((from > to)) && { i=$from; from=$to; to=$i; }
+    ((to > list_total)) && to=$list_total
+
+    path=${list[from]}
+    if [[ $4 == toggle && ${marks[$path]} ]]; then
+        unset 'marks[$path]'
+    else
+        for ((i=from;i<=to;i++)); do marks[${list[i]}]=1; done
+    fi
+
+    set_op "$1"
+    redraw
+}
+
+mark_all() {
+    ((history_mode == 1)) && return
+    [[ ${list[0]} == empty ]] && return
+    [[ $PWD != "$mark_dir" ]] && marks=()
+
+    local item missing=
+    for item in "${list[@]}"; do [[ ${marks[$item]} ]] || missing=1; done
+
+    if [[ $missing ]]; then
+        mark "$1" 0 "$list_total"
+    else
+        marks=()
+        redraw
+    fi
+}
+
+load_marks() {
+    # Copy marks into 'marked_files', sorted by name.
+    marked_files=()
+    local item
+    while IFS= read -r -d '' item; do
+        marked_files+=("$item")
+    done < <(printf '%s\0' "${!marks[@]}" | sort -z)
+}
+
+in_trash() {
+    # True if every path given sits inside the trash (symlinks resolved).
+    local root item parent
+    root=$(cd -P -- "$FFF_TRASH" 2>/dev/null && pwd) || return 1
+    for item; do
+        parent=$(cd -P -- "${item%/*}/" 2>/dev/null && pwd) || return 1
+        [[ $parent == "$root" || $parent == "$root"/* ]] || return 1
+    done
 }
 
 trash() {
-    # Trash a file.
+    # Trash a file. Inside the trash itself, delete it for good.
+    if in_trash "${@:1:$#-1}"; then
+        cmd_line "PERMANENTLY delete [${#marked_files[@]}] items? [y/n]: " y n
+        [[ $cmd_reply != y ]] && return
+        local item
+        for item in "${@:1:$#-1}"; do
+            # Read-only folders would otherwise refuse to empty.
+            [[ -d $item && ! -L $item ]] &&
+                find "$item" -type d -exec chmod u+w {} + 2>/dev/null
+            rm -rf -- "$item" ||
+                cmd_line "error: couldn't delete '${item##*/}'"
+        done
+        undo_now=() undo_was=()
+        return
+    fi
+
     cmd_line "trash [${#marked_files[@]}] items? [y/n]: " y n
 
     [[ $cmd_reply != y ]] &&
@@ -809,20 +826,146 @@ trash() {
         # Pass all but the last argument to the user's
         # custom script. command is used to prevent this function
         # from conflicting with commands named "trash".
-        command "$FFF_TRASH_CMD" "${@:1:$#-1}"
+        user_env command "$FFF_TRASH_CMD" "${@:1:$#-1}"
 
     else
-        cd "$FFF_TRASH" || cmd_line "error: Can't cd to trash directory."
-
-        if cp -alf "$@" &>/dev/null; then
-            rm -r "${@:1:$#-1}"
-        else
-            mv -f "$@"
-        fi
-
-        # Go back to where we were.
-        cd "$OLDPWD" ||:
+        local item
+        undo_now=() undo_was=()
+        for item in "${@:1:$#-1}"; do
+            free_name "$FFF_TRASH" "${item##*/}" "$([[ -d $item ]] && echo 1)"
+            if mv -- "$item" "$REPLY"; then
+                undo_now+=("$REPLY") undo_was+=("$item")
+            else
+                cmd_line "error: couldn't trash '${item##*/}'"
+            fi
+        done
     fi
+}
+
+undo() {
+    ((${#undo_now[@]})) || { status_line "Nothing to undo"; return; }
+
+    local i now was done=0 failed=0 left_now=() left_was=()
+    # Newest first, so an overwrite is unwound in the right order.
+    for ((i=${#undo_now[@]}-1;i>=0;i--)); do
+        now=${undo_now[i]} was=${undo_was[i]}
+        if [[ (-e $now || -L $now) && ! -e $was && ! -L $was ]] &&
+           mv -- "$now" "$was" 2>/dev/null; then
+            ((done++))
+        else
+            ((failed++))
+            left_now=("$now" "${left_now[@]}") left_was=("$was" "${left_was[@]}")
+        fi
+    done
+    undo_now=("${left_now[@]}") undo_was=("${left_was[@]}")
+
+    reload
+    if ((failed)); then
+        status_line "Undo: $done restored, $failed FAILED"
+    else
+        status_line "Undone: restored $done item(s)"
+    fi
+}
+
+resolve_conflicts() {
+    # Fill 'choice' (s, o or r) for each path given. Fails if cancelled.
+    local item name key line
+    if (($# == 1)); then
+        printf "'%s' exists: [s]kip [o]verwrite [r]ename, other cancels " "${1##*/}"
+        read -rsn 1 key
+        echo
+        [[ $key == [sor] ]] || return 1
+        choice[$1]=$key
+        return 0
+    fi
+
+    local file=${XDG_CACHE_HOME:=${HOME}/.cache}/fff/conflicts
+    local -A by_name=()
+    {
+        echo "# s = skip, o = overwrite, r = rename. Empty the file to cancel."
+        for item; do
+            name=${item##*/}
+            name=${name//[^[:print:]]/?}
+            by_name[$name]=$item
+            choice[$item]=s
+            printf 's  %s\n' "$name"
+        done
+    } > "$file"
+
+    user_env ${VISUAL:-${EDITOR:-vi}} "$file" || return 1
+    [[ -s $file ]] || return 1
+
+    while IFS= read -r line || [[ $line ]]; do
+        [[ $line == \#* || ! $line ]] && continue
+        if [[ $line =~ ^([sor])\ \ (.*)$ ]]; then
+            key=${BASH_REMATCH[1]} name=${BASH_REMATCH[2]}
+            if [[ $name && ${by_name[$name]} ]]; then
+                choice[${by_name[$name]}]=$key
+                continue
+            fi
+        fi
+        echo "Can't read this line, nothing was done: $line"
+        read -rsn 1 -p "Press any key."
+        return 1
+    done < "$file"
+}
+
+paste_files() {
+    # paste_files <source>... .   Uses file_program: cp, mv or ln.
+    local op=${file_program[0]} src dest old ok=0 skipped=0 failed=0
+    local conflicts=()
+    local -A choice=()
+
+    for src in "${@:1:$#-1}"; do
+        dest=$PWD/${src##*/}
+        [[ -e $dest || -L $dest ]] && conflicts+=("$src")
+    done
+    if ((${#conflicts[@]})); then
+        resolve_conflicts "${conflicts[@]}" || return 1
+    fi
+
+    undo_now=() undo_was=()
+    for src in "${@:1:$#-1}"; do
+        dest=$PWD/${src##*/} old=
+        case ${choice[$src]} in
+            s) ((skipped++)); continue ;;
+            r)
+                free_name "$PWD" "${src##*/}" "$([[ -d $src ]] && echo 1)"
+                dest=$REPLY
+            ;;
+            o)
+                # Never replace something with itself or with its own content.
+                if [[ $src -ef $dest || $src == "$dest"/* ]]; then
+                    echo "Can't overwrite '${dest##*/}' with itself or its content."
+                    ((failed++)); continue
+                fi
+                # The replaced item goes to the trash, not away.
+                free_name "$FFF_TRASH" "${dest##*/}" "$([[ -d $dest ]] && echo 1)"
+                old=$REPLY
+                mv -- "$dest" "$old" || { ((failed++)); continue; }
+            ;;
+        esac
+
+        if case $op in
+               cp) cp -R -- "$src" "$dest" ;;
+               mv) mv -- "$src" "$dest" ;;
+               ln) ln -s -- "$src" "$dest" ;;
+           esac
+        then
+            ((ok++))
+            if [[ $op == mv ]]; then
+                [[ $old ]] && undo_now+=("$old") undo_was+=("$dest")
+                undo_now+=("$dest") undo_was+=("$src")
+            fi
+        else
+            ((failed++))
+            # Put the replaced item back if nothing took its place.
+            [[ $old && ! -e $dest && ! -L $dest ]] && mv -- "$old" "$dest"
+        fi
+    done
+
+    ((failed)) && read -rsn 1 -p "Some items failed. Press any key."
+    paste_msg="$op: $ok done, $skipped skipped, $failed failed"
 }
 
 bulk_rename() {
@@ -832,7 +975,7 @@ bulk_rename() {
 
     # Save marked files to a file and open them for editing.
     printf '%s\n' "${marked_files[@]##*/}" > "$rename_file"
-    "${EDITOR:-vi}" "$rename_file"
+    user_env "${EDITOR:-vi}" "$rename_file"
 
     # Read the renamed files to an array.
     IFS=$'\n' read -d "" -ra changed_files < "$rename_file"
@@ -859,27 +1002,43 @@ bulk_rename() {
 
     # Let the user double-check the commands and execute them.
     ((renamed == 1)) && {
-        "${EDITOR:-vi}" "$rename_file"
+        user_env "${EDITOR:-vi}" "$rename_file"
 
         source "$rename_file"
         rm "$rename_file"
+
+        undo_now=() undo_was=()
+        for ((i=0;i<${#marked_files[@]};i++)); do
+            local new=$PWD/${changed_files[i]}
+            [[ ! -e ${marked_files[i]} && -e $new ]] &&
+                undo_now+=("$new") undo_was+=("${marked_files[i]}")
+        done
     }
 
     # Fix terminal settings after '$EDITOR'.
     setup_terminal
 }
 
+detach() {
+    # Run a program in its own session so closing the terminal doesn't kill it.
+    if type -p setsid &>/dev/null; then
+        setsid -f "$@" </dev/null &>/dev/null
+    else
+        nohup "$@" </dev/null &>/dev/null &
+        disown
+    fi
+}
+
 open() {
     # Open directories and files.
 
     if [[ $PWD == "HISTORY" ]]; then
-        # Extract directory from history line, strip surrounding quotes, and expand leading '~'
+        # Extract directory from history line
+        # Strip surrounding quotes and expand a leading '~'.
         local selected_dir="${list[scroll]#cd }"
-        selected_dir="${selected_dir#\"}"
-        selected_dir="${selected_dir%\"}"
-        selected_dir="${selected_dir#\'}"
-        selected_dir="${selected_dir%\'}"
-        selected_dir="${selected_dir/#\~/$HOME}"
+        selected_dir=${selected_dir#[\"\']}
+        selected_dir=${selected_dir%[\"\']}
+        selected_dir=${selected_dir/#\~/$HOME}
         
         # Save current history position
         local saved_history_scroll=$scroll
@@ -890,7 +1049,6 @@ open() {
         scroll=$saved_scroll
         list_total=$saved_list_total
         PWD=$saved_PWD
-        marked_files=("${saved_marked_files[@]}")
         search=$saved_search
         history_mode=$saved_history_mode
 
@@ -909,7 +1067,6 @@ open() {
             saved_scroll=$scroll
             saved_list_total=$list_total
             saved_PWD=$PWD
-            saved_marked_files=("${marked_files[@]}")
             saved_search=$search
             saved_history_mode=$history_mode
             
@@ -919,7 +1076,6 @@ open() {
             scroll=$saved_history_scroll
             list_total=${#history_full_list[@]}-1
             PWD="HISTORY"
-            marked_files=()
             search=
             history_mode=1
             redraw
@@ -967,74 +1123,26 @@ open() {
                 clear_screen
                 reset_terminal
                 # Open all text-based files in '$EDITOR'.
-                "${VISUAL:-${EDITOR:-vi}}" "$file_path"
+                user_env "${VISUAL:-${EDITOR:-vi}}" "$file_path"
                 setup_terminal
                 redraw
             ;;
-            audio/*|video/*)
-                if [[ $os == "Windows" ]]; then
-                    start "" "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    open "$file_path" &>/dev/null &
-                else
-                    nohup xdg-open "$file_path" &>/dev/null &
-                    disown
-                fi
-            ;;
-            application/pdf)
-                if [[ $os == "Windows" ]]; then
-                    start "" "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    open "$file_path" &>/dev/null &
-                else
-                    nohup xdg-open "$file_path" &>/dev/null &
-                    disown
-                fi
-            ;;
-            application/msword|application/vnd.openxmlformats-officedocument.wordprocessingml.*)
-                if [[ $os == "Windows" ]]; then
-                    start winword "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    open -a "Microsoft Word" "$file_path" &>/dev/null &
-                else
-                    nohup xdg-open "$file_path" &>/dev/null &
-                    disown
-                fi
-            ;;
-            application/vnd.ms-excel|application/vnd.openxmlformats-officedocument.spreadsheetml.*)
-                if [[ $os == "Windows" ]]; then
-                    start excel "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    open -a "Microsoft Excel" "$file_path" &>/dev/null &
-                else
-                    nohup xdg-open "$file_path" &>/dev/null &
-                    disown
-                fi
-            ;;
-            application/vnd.ms-powerpoint|application/vnd.openxmlformats-officedocument.presentationml.*)
-                if [[ $os == "Windows" ]]; then
-                    start powerpnt "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    open -a "Microsoft PowerPoint" "$file_path" &>/dev/null &
-                else
-                    nohup xdg-open "$file_path" &>/dev/null &
-                    disown
-                fi
-            ;;
             *)
-                # Generic opener for all other types
-                if [[ $os == "Windows" ]]; then
-                    # 'start' is used to open files with their default applications on WIndows.
-                    start "" "$file_path"
-                elif [[ $os == "Mac" ]]; then
-                    # 'open':   Open a file in the default application on Mac.
-                    open "$file_path" &>/dev/null &
+                if [[ $os != "Windows" ]]; then
+                    # Linux and macOS ('opener' is 'open' on macOS).
+                    user_env detach "${FFF_OPENER:-${opener:-xdg-open}}" "$file_path"
                 else
-                    # 'nohup':  Make the process immune to hangups.
-                    # '&':      Send it to the background.
-                    # 'disown': Detach it from the shell.
-                    nohup "${FFF_OPENER:-${opener:-xdg-open}}" "$1" &>/dev/null &
-                    disown
+                    # Office documents are sent to Microsoft Office by name.
+                    case $mime_type in
+                        application/msword*|*officedocument.wordprocessingml.*)
+                            user_env start winword "$file_path" ;;
+                        application/vnd.ms-excel*|*officedocument.spreadsheetml.*)
+                            user_env start excel "$file_path" ;;
+                        application/vnd.ms-powerpoint*|*officedocument.presentationml.*)
+                            user_env start powerpnt "$file_path" ;;
+                        *)
+                            user_env start "" "$file_path" ;;
+                    esac
                 fi
             ;;
         esac
@@ -1172,132 +1280,95 @@ cmd_line() {
 }
 
 extract() {
-    # Extract an archive using 7-zip (or native unzip/tar fallback when 7z is unavailable).
+    # Extract with 7-zip, or unzip/tar when 7z is missing.
+    [[ -f "${list[scroll]}" ]] || return
 
-    if [[ -f "${list[scroll]}" ]]; then
-        archive_file="${list[scroll]}"
-        archive_dir="${archive_file%.*}"
+    local archive_file=${list[scroll]}
+    local archive_dir=${archive_file%.*} cmd=()
+    [[ $archive_dir == "$archive_file" ]] && archive_dir+=_extracted
+    mime_type=$(file -b --mime-type -- "$archive_file")
 
-        # Get MIME type
-        mime_type=$(file -b --mime-type -- "$archive_file")
+    case $mime_type in
+        application/zip|application/x-7z-compressed|application/x-rar|\
+        application/x-rar-compressed|application/x-tar|application/gzip|\
+        application/x-gzip|application/x-bzip2|application/x-xz|\
+        application/x-cab|application/x-iso9660-image|application/x-lzma|\
+        application/x-rpm|application/x-archive) ;;
+        *) status_line "Error: Unsupported MIME type: $mime_type"; return ;;
+    esac
 
-        if command -v 7z &>/dev/null; then
-            case "$mime_type" in
-                application/zip|\
-                application/x-7z-compressed|\
-                application/x-rar|\
-                application/x-rar-compressed|\
-                application/x-tar|\
-                application/gzip|\
-                application/x-bzip2|\
-                application/x-xz|\
-                application/x-cab|\
-                application/x-iso9660-image|\
-                application/x-lzma|\
-                application/x-rpm|\
-                application/x-archive)
-                    mkdir -p "$archive_dir"
-                    7z x "$archive_file" -o"$archive_dir" > /dev/null 2>&1 &
-                    pid=$!
-
-                    while kill -0 "$pid" 2>/dev/null; do
-                        status_line $'\e[37;40m Extracting '"${archive_file##*/}..."$'\e[0m'
-                        sleep 1
-                    done
-
-                    status_line $'\e[37;40m Extraction complete: '"${archive_file##*/}"$'\e[0m'
-                    sleep 0.1
-                ;;
-                *)
-                    status_line "Error: Unsupported MIME type: $mime_type"
-                    sleep 0.1
-                    return
-                ;;
-            esac
-        else
-            case "$mime_type" in
-                application/zip)
-                    mkdir -p "$archive_dir"
-                    unzip -q -o "$archive_file" -d "$archive_dir" > /dev/null 2>&1 &
-                    pid=$!
-                ;;
-                application/x-tar|\
-                application/gzip|\
-                application/x-gzip|\
-                application/x-bzip2|\
-                application/x-xz)
-                    mkdir -p "$archive_dir"
-                    tar -xf "$archive_file" -C "$archive_dir" > /dev/null 2>&1 &
-                    pid=$!
-                ;;
-                *)
-                    status_line "Error: '7z' is required for MIME type: $mime_type"
-                    sleep 0.1
-                    return
-                ;;
-            esac
-
-            while kill -0 "$pid" 2>/dev/null; do
-                status_line $'\e[37;40m Extracting '"${archive_file##*/}..."$'\e[0m'
-                sleep 0.2
-            done
-
-            status_line $'\e[37;40m Extraction complete: '"${archive_file##*/}"$'\e[0m'
-            sleep 0.1
-        fi
-        redraw full
+    if command -v 7z &>/dev/null; then
+        cmd=(7z x -aos "$archive_file" -o"$archive_dir")
+    else
+        case $mime_type in
+            application/zip)
+                cmd=(unzip -q -n "$archive_file" -d "$archive_dir") ;;
+            application/x-tar|application/gzip|application/x-gzip|\
+            application/x-bzip2|application/x-xz)
+                cmd=(tar -xf "$archive_file" -C "$archive_dir") ;;
+            *) status_line "Error: '7z' is required for: $mime_type"; return ;;
+        esac
     fi
+
+    mkdir -p "$archive_dir"
+    "${cmd[@]}" </dev/null &>/dev/null &
+    pid=$!
+
+    while kill -0 "$pid" 2>/dev/null; do
+        status_line $'\e[37;40m Extracting '"${archive_file##*/}..."$'\e[0m'
+        sleep 0.2
+    done
+
+    local result="Extraction complete"
+    wait "$pid" || { result="Extraction FAILED"; sleep 1; }
+    redraw full
+    status_line "$result: ${archive_file##*/}"
 }
 
 archive() {
-    # Archive a directory into a 7-zip archive (or .zip fallback when 7z is unavailable).
+    # Archive a directory with 7-zip, or zip when 7z is missing.
+    [[ -d "${list[scroll]}" ]] || return
 
-    local archiver=""
+    local ext cmd=() source_dir=${list[scroll]}
     if command -v 7z &>/dev/null; then
-        archiver="7z"
+        ext=7z
     elif command -v zip &>/dev/null; then
-        archiver="zip"
+        ext=zip
     else
         status_line "Error: Neither '7z' nor 'zip' is installed."
         return
     fi
 
-    # Archive the selected directory
-    if [[ -d "${list[scroll]}" ]]; then
-        cmd_line "Archive name: "
-        [[ $cmd_reply ]] && {
-            if [[ $archiver == 7z ]]; then
-                archive_name="${cmd_reply}.7z"
-            else
-                archive_name="${cmd_reply}.zip"
-            fi
+    cmd_line "Archive name: "
+    [[ $cmd_reply ]] || { redraw full; return; }
+    local archive_name=$PWD/$cmd_reply.$ext
 
-            if [[ -f "$archive_name" ]]; then
-                status_line "Warning: '$archive_name' already exists."
-                sleep 0.1
-            elif [[ -w "$PWD" ]]; then
-                if [[ $archiver == 7z ]]; then
-                    7z a -mx=9 "$archive_name" "${list[scroll]}"/* > /dev/null 2>&1 &
-                    pid=$!
-                else
-                    (cd "$PWD" && zip -rq "$archive_name" "${list[scroll]##*/}") > /dev/null 2>&1 &
-                    pid=$!
-                fi
-
-                while kill -0 "$pid" 2>/dev/null; do
-                    status_line $'\e[37;40m Archiving to '"$archive_name..."$'\e[0m'
-                    sleep 0.2
-                done
-
-                status_line $'\e[37;40m Archiving complete: '"$archive_name"$'\e[0m'
-                sleep 0.1
-            else
-                status_line "Warning: No write access to directory."
-                sleep 0.1
-            fi
-        }
-        redraw full
+    if [[ -e $archive_name ]]; then
+        cmd_line "warn: '${archive_name##*/}' already exists."
+        return
+    elif [[ ! -w $PWD ]]; then
+        cmd_line "warn: no write access to dir."
+        return
     fi
+
+    # Run from inside the folder so hidden files are included.
+    if [[ $ext == 7z ]]; then
+        cmd=(7z a -mx=9 "$archive_name" .)
+    else
+        cmd=(zip -rq "$archive_name" .)
+    fi
+    (cd "$source_dir" && "${cmd[@]}") </dev/null &>/dev/null &
+    pid=$!
+
+    while kill -0 "$pid" 2>/dev/null; do
+        status_line $'\e[37;40m Archiving to '"${archive_name##*/}..."$'\e[0m'
+        sleep 0.2
+    done
+
+    local result="Archiving complete"
+    wait "$pid" || { result="Archiving FAILED"; sleep 1; }
+    redraw full
+    status_line "$result: ${archive_name##*/}"
 }
 
 key() {
@@ -1315,6 +1386,7 @@ key() {
     # Cancel repeat count or pending keys by pressing only Esc
     if [[ ${special_key} == $'\e' ]]; then
         repeat_count=""
+        visual=
         status_line $'\e[2K\r'  # Clear line
         redraw
         return
@@ -1333,6 +1405,23 @@ key() {
         repeat_count=""
         
         case ${special_key:-$1} in
+            # 10y: mark 10 rows from the cursor (same for m d s b).
+            ${FFF_KEY_YANK:=y}|${FFF_KEY_MOVE:=m}|${FFF_KEY_TRASH:=d}|\
+            ${FFF_KEY_LINK:=s}|${FFF_KEY_BULK_RENAME:=b})
+                if [[ ! $visual ]]; then
+                    ((count > 0)) && mark "$1" "$scroll" "$((scroll + count - 1))"
+                    return
+                fi
+                ;;
+
+            # 25G / 25g: jump to line 25.
+            ${FFF_KEY_TO_TOP:=g}|${FFF_KEY_TO_BOTTOM:=G})
+                ((scroll = count > 0 ? count - 1 : 0))
+                ((scroll > list_total)) && scroll=$list_total
+                redraw
+                return
+                ;;
+
             ${FFF_KEY_SCROLL_DOWN1:=j}|\
             ${FFF_KEY_SCROLL_DOWN2:=$'\e[B'}|\
             ${FFF_KEY_SCROLL_DOWN3:=$'\eOB'})
@@ -1359,7 +1448,39 @@ key() {
         esac
     fi
 
+    # Visual mode: V, move, then y/m/d/s/b.
+    if [[ $visual ]]; then
+        case ${special_key:-$1} in
+            y|m|d|s|b|"${FFF_KEY_YANK:=y}"|"${FFF_KEY_MOVE:=m}"|"${FFF_KEY_TRASH:=d}"|\
+            "${FFF_KEY_LINK:=s}"|"${FFF_KEY_BULK_RENAME:=b}")
+                local anchor=$visual
+                visual=
+                mark "$1" "$anchor" "$scroll"
+                return ;;
+            V) visual=; redraw; return ;;
+            j|k|g|G|$'\004'|$'\025'|$'\e[A'|$'\e[B'|$'\eOA'|$'\eOB') ;;
+            *) visual=; redraw ;;
+        esac
+    fi
+
     case ${special_key:-$1} in
+        V)
+            ((history_mode == 0)) && [[ ${list[0]} != empty ]] && {
+                visual=$scroll
+                status_line
+            }
+        ;;
+
+        # Half page down / up.
+        $'\004'|$'\025')
+            local half=$((max_items / 2 > 0 ? max_items / 2 : 1))
+            [[ $1 == $'\025' ]] && ((half = -half))
+            ((scroll += half))
+            ((scroll > list_total)) && scroll=$list_total
+            ((scroll < 0)) && scroll=0
+            redraw
+        ;;
+
         # Open list item.
         # 'C' is what bash sees when the right arrow is pressed
         # ('\e[C' or '\eOC').
@@ -1408,7 +1529,7 @@ key() {
                 ((scroll++))
                 ((y < max_items)) && ((y++))
 
-                if ((scroll == list_total)); then
+                if ((scroll == list_total || max_items < 2)) || [[ $visual ]]; then
                     # full redraw when reaching last item
                     redraw
                 else
@@ -1432,7 +1553,7 @@ key() {
             ((scroll > 0)) && {
                 ((scroll--))
 
-                if ((scroll <= 0)); then
+                if ((scroll <= 0 || max_items < 2)) || [[ $visual ]]; then
                     # full redraw near top
                     redraw
                 else
@@ -1501,7 +1622,7 @@ key() {
             export FFF_LEVEL
             ((FFF_LEVEL++))
 
-            cd "$PWD" && "$SHELL"
+            cd "$PWD" && user_env "$SHELL"
             setup_terminal
             redraw full
         ;;
@@ -1512,8 +1633,7 @@ key() {
         ${FFF_KEY_TRASH:=d}|\
         ${FFF_KEY_LINK:=s}|\
         ${FFF_KEY_BULK_RENAME:=b})
-            mark "$scroll" "$1"
-            redraw_numbers
+            mark "$1" "$scroll" "$scroll" toggle
         ;;
 
         # Mark all files for operation.
@@ -1522,13 +1642,12 @@ key() {
         ${FFF_KEY_TRASH_ALL:=D}|\
         ${FFF_KEY_LINK_ALL:=S}|\
         ${FFF_KEY_BULK_RENAME_ALL:=B})
-            mark all "$1"
-            redraw_numbers
+            mark_all "$1"
         ;;
 
         # Do the file operation.
         ${FFF_KEY_PASTE:=p})
-            [[ ${marked_files[*]} ]] && {
+            ((history_mode == 0 && ${#marks[@]})) && {
                 [[ ! -w $PWD ]] && {
                     cmd_line "warn: no write access to dir."
                     return
@@ -1538,21 +1657,52 @@ key() {
                 clear_screen
                 reset_terminal
 
+                load_marks
                 stty echo
                 printf '\e[1mfff\e[m: %s\n' "Running ${file_program[0]}"
-                "${file_program[@]}" "${marked_files[@]}" .
+                local paste_msg= cancelled=
+                case ${file_program[0]} in
+                    cp|mv|ln)
+                        paste_files "${marked_files[@]}" . || cancelled=1 ;;
+                    *)
+                        "${file_program[@]}" "${marked_files[@]}" . ;;
+                esac
                 stty -echo
 
-                marked_files=()
+                [[ $cancelled ]] || marks=()
                 setup_terminal
                 redraw full
+                [[ $cancelled ]] && status_line "Cancelled, marks kept"
+                [[ $paste_msg ]] && status_line "$paste_msg"
+            }
+        ;;
+
+        # Undo the last trash, move or rename.
+        ${FFF_KEY_UNDO:=u})
+            ((history_mode == 0)) && undo
+        ;;
+
+        # Cycle sorting: name, size, time.
+        ${FFF_KEY_SORT:=o})
+            ((history_mode == 0)) && {
+                case $sort_mode in
+                    name) sort_mode=size ;;
+                    size) sort_mode=time ;;
+                    *)    sort_mode=name ;;
+                esac
+                local current=${list[scroll]} n
+                read_dir
+                for n in "${!list[@]}"; do
+                    [[ ${list[n]} == "$current" ]] && scroll=$n
+                done
+                redraw
             }
         ;;
 
         # Clear all marked files.
         ${FFF_KEY_CLEAR:=c})
-            [[ ${marked_files[*]} ]] && {
-                marked_files=()
+            ((${#marks[@]})) && {
+                marks=()
                 redraw
             }
         ;;
@@ -1569,7 +1719,9 @@ key() {
                     cmd_line "warn: '$cmd_reply' already exists."
 
                 elif [[ -w ${list[scroll]} ]]; then
-                    mv "${list[scroll]}" "${PWD}/${cmd_reply}"
+                    local old_path=${list[scroll]}
+                    mv -- "$old_path" "${PWD}/${cmd_reply}" &&
+                        undo_now=("${PWD}/${cmd_reply}") undo_was=("$old_path")
                     redraw full
 
                 else
@@ -1616,23 +1768,21 @@ key() {
             [[ -e "${list[scroll]}" ]] && {
                 clear_screen
                 status_line "${list[scroll]}"
-                if [[ -n $FFF_STAT_CMD ]]; then
+                if [[ $FFF_STAT_CMD ]]; then
                     stat_output=$("$FFF_STAT_CMD" "${list[scroll]}")
-                elif [[ $OSTYPE == darwin* ]]; then
-                    stat_output=$(stat -x "${list[scroll]}")
-                else
+                elif stat --version &>/dev/null; then
                     stat_output=$(stat "${list[scroll]}")
+                else
+                    stat_output=$(stat -x "${list[scroll]}")
                 fi
                 file_size=$(awk '/Size:/ {print $2; exit}' <<< "$stat_output")
-                if command -v numfmt >/dev/null 2>&1; then
+                if command -v numfmt &>/dev/null; then
                     human_readable_size=$(numfmt --to=iec-i --suffix=B --format='%3.1f' <<< "$file_size")
                 else
                     human_readable_size=$(awk -v s="${file_size:-0}" 'BEGIN {
                         split("B KiB MiB GiB TiB", u, " ")
-                        i = 1
-                        while (s >= 1024 && i < 5) { s /= 1024; i++ }
-                        if (i == 1) printf "%d %s", s, u[i]
-                        else printf "%.1f %s", s, u[i]
+                        for (i = 1; s >= 1024 && i < 5; i++) s /= 1024
+                        printf "%.1f %s", s, u[i]
                     }')
                 fi
                 echo "$stat_output"
@@ -1759,6 +1909,14 @@ key() {
     esac
 }
 
+on_resize() {
+    # The trap can fire inside 'IFS= read', so restore normal word splitting.
+    local IFS=$' \t\n'
+    get_term_size
+    printf '\e[2J'
+    redraw
+}
+
 main() {
     # Handle a directory as the first argument.
     # 'cd' is a cheap way of finding the full path to a directory.
@@ -1812,7 +1970,7 @@ main() {
     trap 'reset_terminal' EXIT
 
     # Trap the window resize signal (handle window resize events).
-    trap 'get_term_size; redraw' WINCH
+    trap 'on_resize' WINCH
 
     get_os
     get_term_size
