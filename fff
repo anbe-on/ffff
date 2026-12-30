@@ -64,7 +64,7 @@ setup_terminal() {
     printf '\e[?1049h\e[?7l\e[?25l\e[2J\e[1;%sr' "$max_items"
 
     # Hide echoing of user input
-    stty -echo
+    stty -echo -icanon
 }
 
 reset_terminal() {
@@ -78,7 +78,7 @@ reset_terminal() {
     printf '\e[?7h\e[?25h\e[2J\e[;r\e[?1049l'
 
     # Show user input.
-    stty echo
+    stty echo icanon
 }
 
 clear_screen() {
@@ -1910,10 +1910,11 @@ key() {
 }
 
 on_resize() {
-    # The trap can fire inside 'IFS= read', so restore normal word splitting.
-    local IFS=$' \t\n'
+    # Runs from the main loop, never from inside the signal itself, so a
+    # draw is never interrupted by another draw.
+    resized=
     get_term_size
-    printf '\e[2J'
+    printf '\e[r\e[2J'
     redraw
 }
 
@@ -1970,7 +1971,10 @@ main() {
     trap 'reset_terminal' EXIT
 
     # Trap the window resize signal (handle window resize events).
-    trap 'on_resize' WINCH
+    # Only note the resize here. 'checkwinsize' is off so bash doesn't change
+    # LINES and COLUMNS behind our back in the middle of a draw.
+    shopt -u checkwinsize
+    trap 'resized=1' WINCH
 
     get_os
     get_term_size
@@ -1978,9 +1982,24 @@ main() {
     setup_terminal
     redraw full
 
+    # A timeout on the keyboard read can swallow a keypress, so never put one
+    # there. Ask whether a key is waiting ('read -t 0' takes nothing), and if
+    # not, pause on a pipe that never receives data.
+    local nap_fd=
+    { exec {nap_fd}<> <(:); } 2>/dev/null
+
     # Vintage infinite loop.
     for ((;;)); {
-        read "${read_flags[@]}" -srn 1 && key "$REPLY"
+        [[ $resized ]] && on_resize
+
+        if [[ ! $nap_fd ]]; then
+            # No spare pipe on this system: fall back to a timed read.
+            read "${read_flags[@]}" -srn 1 && key "$REPLY"
+        elif read -t 0; then
+            read -srn 1 && key "$REPLY"
+        else
+            read -t 0.05 -u "$nap_fd"
+        fi
 
         # Exit if there is no longer a terminal attached.
         [[ -t 1 ]] || exit 1
