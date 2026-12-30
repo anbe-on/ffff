@@ -109,6 +109,25 @@ f() {
 }
 ```
 
+#### Zsh (macOS default)
+```sh
+# Add this to your ~/.zshrc
+f() {
+    local prev_dir="$PWD"
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/fff"
+    fff "$@"
+    if [[ -f "$cache_dir/.fff_d" ]]; then
+        local new_dir
+        new_dir="$(cat "$cache_dir/.fff_d")"
+        if [[ -n "$new_dir" && "$new_dir" != "$prev_dir" ]]; then
+            cd "$new_dir" || return
+            print -s "cd $PWD"
+            fc -AI
+        fi
+    fi
+}
+```
+
 ## Usage
 
 ```sh
