@@ -239,6 +239,10 @@ r  notes.md
 
 `r` pastes as `name_1.ext`. `o` moves the old item to the trash first; a folder is replaced, not merged.
 
+### Extracting
+
+If the target folder already exists, `z` asks to extract into a new one (`name_1`). Declining cancels, so nothing is overwritten.
+
 ### Undo and trash
 
 - `u` reverses the last trash, move or rename. It goes back one step and is forgotten on quit. Copies and links are not undone.
